@@ -1,5 +1,10 @@
 # Argusz Security Dashboard
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![PHP 8.4+](https://img.shields.io/badge/PHP-8.4%2B-777BB4.svg)](https://www.php.net/)
+[![Laravel 12](https://img.shields.io/badge/Laravel-12-FF2D20.svg)](https://laravel.com/)
+[![Quality Assurance](https://github.com/Schouten-Zekerheid/argusz-security-dashboard/actions/workflows/quality_assurance.yml/badge.svg)](https://github.com/Schouten-Zekerheid/argusz-security-dashboard/actions/workflows/quality_assurance.yml)
+
 Argusz is an open-source security dashboard for CI/CD scan results. It collects
 findings from security tools, groups them by service and repository, and turns
 raw scanner output into operational views for developers, security teams, and
@@ -17,17 +22,102 @@ from any type of scanner that exports this format.
 
 ---
 
+## Screenshots
+
+<!-- TODO: replace the placeholders below with real images before publishing.
+     Generate them from seeded demo data (`php artisan db:seed --class=DemoDataSeeder`),
+     never from real scan results. Store under docs/screenshots/. -->
+
+|                        |                                                    |
+| ---------------------- | -------------------------------------------------- |
+| ![Service overview](docs/screenshots/services.png)   | Services ranked by open findings and risk. |
+| ![Finding detail](docs/screenshots/finding.png)      | A single finding with source context and lifecycle state. |
+| ![Trends](docs/screenshots/trends.png)               | MTTR, SLA aging, and risk velocity over time. |
+
+---
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Features](#features)
+- [Finding lifecycle](#finding-lifecycle)
+- [Tech Stack](#tech-stack)
+- [Requirements](#requirements)
+- [Local Installation](#local-installation)
+- [Configuration](#configuration)
+- [Ingest API](#ingest-api)
+- [CI/CD Scanning Workflows](#cicd-scanning-workflows)
+- [Blocking the pipeline on findings](#blocking-the-pipeline-on-findings)
+- [Deploying to production](#deploying-to-production)
+- [Quality Checks](#quality-checks)
+- [Contributing](#contributing)
+- [Security](#security)
+- [License](#license)
+
+---
+
+## How it works
+
+```
+┌──────────────────────┐
+│ Your repository      │
+│ GitHub Actions       │
+│                      │
+│  Trivy   → SARIF     │
+│  Gitleaks→ SARIF     │
+│  Semgrep → SARIF     │
+│  Checkov → SARIF     │
+└──────────┬───────────┘
+           │ ci-pusher.php normalises all SARIF into one payload
+           │ OIDC token minted per run — no stored API keys
+           ▼
+    POST /api/ingest ──► ┌──────────────────────────────┐
+                         │ Argusz                       │
+                         │                              │
+                         │ validate OIDC + allowlist    │
+                         │ fingerprint each finding     │
+                         │ diff against previous run    │
+                         │ assign lifecycle state       │
+                         └──────────────┬───────────────┘
+                                        │
+                    ┌───────────────────┼───────────────────┐
+                    ▼                   ▼                   ▼
+              MongoDB              Dashboard            Jira / Teams
+            (scan data)         (views, trends)          (optional)
+```
+
+Findings are fingerprinted so the same issue is recognised across runs. That is
+what makes the lifecycle states below possible, and it is the difference between
+a dashboard and a pile of scanner logs.
+
 ## Features
 
 - Ingest API for CI/CD pipelines.
 - Configurable GitHub Actions OIDC validation for trusted scan submissions.
 - Service, repository, pipeline-run, and finding views.
 - Finding lifecycle tracking with open, resolved, returning, and snoozed states.
+- Pipeline gating on blocking findings, with snoozes honoured.
 - Trend analysis with MTTR, SLA aging, risk velocity, and repository comparison.
 - Role-based access control with Spatie Permission.
 - Optional issue tracker integration, with Jira as the current provider.
 - Optional critical-finding notifications, with Microsoft Teams as the current provider.
 - Audit logs for administrative actions.
+
+## Finding lifecycle
+
+Every finding carries a state rather than simply existing or not existing:
+
+| State         | Meaning                                                              |
+| ------------- | -------------------------------------------------------------------- |
+| **open**      | Present in the latest scan and not yet addressed.                     |
+| **resolved**  | Present in an earlier scan, absent from the latest one.               |
+| **returning** | Was resolved, and has appeared again.                                 |
+| **snoozed**   | Consciously accepted for now, and excluded from pipeline gating.      |
+
+`returning` is the state worth paying attention to. A vulnerability that was
+fixed and came back usually means a pinned dependency drifted or a patch was
+reverted — a different problem from one nobody has looked at yet. Dashboards that
+only track open and closed collapse both into the same number.
 
 ## Tech Stack
 
@@ -40,6 +130,10 @@ from any type of scanner that exports this format.
 - Chart.js
 - MySQL or another relational database for users, roles, sessions, queues, and audit logs
 - MongoDB for security scan data
+
+Scan data lives in MongoDB because findings are deeply nested documents whose
+shape varies per scanner; users, roles, sessions, queues, and audit logs use a
+relational database where transactional integrity matters.
 
 ## Requirements
 
@@ -95,6 +189,9 @@ in local development with:
 ```dotenv
 TELESCOPE_ENABLED=true
 ```
+
+> **Never enable Telescope in production.** It records requests, including
+> ingest payloads containing findings.
 
 ## Configuration
 
@@ -206,14 +303,26 @@ The request must include a valid Bearer token from GitHub Actions OIDC. The
 payload includes repository metadata, branch, commit, actor, environment, and
 findings per supported tool.
 
+Authentication uses a token minted per workflow run and validated against
+`OIDC_ISSUER`, `OIDC_AUDIENCE`, and the `OIDC_ALLOWED_REPOSITORIES` allowlist.
+No long-lived API key is stored in the scanning repository.
+
 ## CI/CD Scanning Workflows
 
 The `.github/workflows/` directory contains reusable workflows that run the
 supported scanners (Trivy, Gitleaks, Semgrep, Checkov), normalize their SARIF
 output with `ci-pusher.php`, and push results to a running Argusz instance.
 
-To use them in your own repositories, configure the following in the scanning
-repository's GitHub settings:
+Two helper scripts live in the project root because pipelines run them
+standalone, outside a booted Laravel application:
+
+| Script               | Purpose                                                                                                        |
+| -------------------- | -------------------------------------------------------------------------------------------------------------- |
+| `ci-pusher.php`      | Collects `.sarif` and `.json` output from a results directory, normalises it into a single payload, and posts it to `/api/ingest`. |
+| `check-blocking.php` | Inspects the normalised payload and exits non-zero if any non-snoozed blocking finding is present.               |
+
+To use these workflows in your own repositories, configure the following in the
+scanning repository's GitHub settings:
 
 - **Secret `DASHBOARD_URL`** — base URL of your Argusz instance.
 - **Secret `CROSS_READ_REPO_TOKEN`** — token used to trigger and read scan runs.
@@ -222,6 +331,55 @@ repository's GitHub settings:
 
 The repository submitting scans must also be listed in `OIDC_ALLOWED_REPOSITORIES`
 on the Argusz instance, otherwise ingest is rejected.
+
+## Blocking the pipeline on findings
+
+`check-blocking.php` lets a build fail on serious findings while respecting
+snoozes set in the dashboard. It fetches snoozed fingerprints for the target
+repository, removes them from consideration, and exits `1` if anything blocking
+remains.
+
+```bash
+php check-blocking.php normalized-payload.json
+```
+
+Default blocking rules:
+
+| Tool     | Blocks on                 |
+| -------- | ------------------------- |
+| Gitleaks | any finding               |
+| Trivy    | severity `CRITICAL`       |
+| Semgrep  | `tool_severity` `ERROR`   |
+| Checkov  | severity `CRITICAL`, `HIGH` |
+
+Exit codes: `0` when nothing blocking remains (or everything blocking is
+snoozed), `1` when one or more non-snoozed blocking findings are present.
+
+Required environment variables:
+
+| Variable                         | Source                        |
+| -------------------------------- | ----------------------------- |
+| `DASHBOARD_URL`                  | your Argusz instance          |
+| `TARGET_REPO_URL`                | repository being scanned      |
+| `ACTIONS_ID_TOKEN_REQUEST_TOKEN` | injected by GitHub Actions    |
+| `ACTIONS_ID_TOKEN_REQUEST_URL`   | injected by GitHub Actions    |
+
+Because snoozes are read at gate time, accepting a finding in the dashboard
+unblocks the pipeline without editing an ignore file in the repository.
+
+## Deploying to production
+
+Argusz stores security findings and integration credentials. Treat the instance
+as sensitive infrastructure.
+
+- Set `APP_ENV=production`, `APP_DEBUG=false`, and a unique `APP_KEY`.
+- Keep `TELESCOPE_ENABLED=false`.
+- Serve over HTTPS only, and do not expose the instance to the public internet
+  without authentication in front of it.
+- Run a queue worker — ingest processing and notifications are queued.
+- Set `OIDC_ALLOWED_REPOSITORIES` explicitly. Ingest is rejected until it is set.
+- Enable `DOCUMENTDB_TLS=true` for any MongoDB instance not on localhost.
+- Scope `GITHUB_TOKEN` to read-only access on the repositories you link.
 
 ## Quality Checks
 
@@ -233,26 +391,17 @@ composer ci
 The project includes PHPUnit tests, Laravel Pint, Prettier for Blade templates,
 PHPStan, Rector, and PHP Insights checks.
 
-## Open Source Readiness
-
-Before publishing your own fork or deployment-specific distribution, verify:
-
-- no real `.env` files, API tokens, tenant IDs, webhook URLs, or database dumps are committed;
-- no internal company names, domains, users, repositories, pipeline URLs, or customer data remain;
-- branding assets are either generic or explicitly licensed for public use;
-- old git history has been checked for secrets before making an existing repository public.
-
-If the current private repository has ever contained secrets or internal-only
-data, publish a fresh public repository with clean history instead of making the
-private repository public.
-
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md).
+
+Forking Argusz for your own deployment? See the publishing checklist in
+[CONTRIBUTING.md](CONTRIBUTING.md#publishing-a-fork) before making a repository
+public.
 
 ## Security
 
-See [SECURITY.md](SECURITY.md).
+See [SECURITY.md](SECURITY.md). Do not report vulnerabilities in public issues.
 
 ## License
 
